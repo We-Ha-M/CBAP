@@ -1,0 +1,4 @@
+Python 3.14.4
+numpy 2.4.4
+Linux 6.6.87.2-microsoft-standard-WSL2 x86_64
+logical cpus: 16

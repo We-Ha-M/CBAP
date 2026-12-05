@@ -1,0 +1,5 @@
+starts 66 charged==raw==nfev+njev True max raw 500
+root successes 62 of 62 residual<=1e-8 62
+('broyden_tridiagonal60', 1, 446, 446, 446, True, True, 2.8457249041605285e-15)
+('broyden_tridiagonal60', 2, 500, 500, 500, True, True, 1.408347334840379e-10)
+('broyden_tridiagonal120', 1, 500, 500, 500, True, True, 1.772466799419013e-14)

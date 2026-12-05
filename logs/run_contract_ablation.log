@@ -1,0 +1,44 @@
+numpy/linalg/_linalg.py:2767: RuntimeWarning: overflow encountered in dot
+  sqnorm = x.dot(x)
+[mechanism:baseline] contract done
+[mechanism:baseline] descent_accept done
+[mechanism:baseline] no_accept_test done
+[mechanism:baseline] no_ranking done
+[mechanism:baseline] no_screening done
+[mechanism:baseline] descent_unranked_unscreened done
+[mechanism:hard_budget] contract done
+[mechanism:hard_budget] descent_accept done
+[mechanism:hard_budget] no_accept_test done
+[mechanism:hard_budget] no_ranking done
+[mechanism:hard_budget] no_screening done
+[mechanism:hard_budget] descent_unranked_unscreened done
+[mechanism:hard_oracle] contract done
+[mechanism:hard_oracle] descent_accept done
+run_level3_benchmarks_logged.py:3114: RuntimeWarning: overflow encountered in exp
+  return 2.0 * x - left - right + h120 * h120 * (np.exp(x) - 1.0)
+run_level3_benchmarks_logged.py:193: RuntimeWarning: overflow encountered in dot
+  return 0.5 * float(np.dot(F, F))
+[mechanism:hard_oracle] no_accept_test done
+[mechanism:hard_oracle] no_ranking done
+[mechanism:hard_oracle] no_screening done
+[mechanism:hard_oracle] descent_unranked_unscreened done
+[collection:local] full done
+[collection:local] no_newton_ls done
+[collection:local] no_lm done
+[collection:local] no_krylov done
+[collection:local] no_fallback done
+[collection:local] newton_ls_only done
+[collection:local] lm_only done
+[collection:local] krylov_only done
+[collection:local] fallback_only done
+[collection:hybrid] full done
+[collection:hybrid] no_radial done
+[collection:hybrid] no_restarts done
+[collection:hybrid] no_branch done
+[collection:hybrid] no_escape done
+[collection:hybrid] no_box done
+[collection:hybrid] local_only done
+[collection:hybrid] local_no_newton_ls done
+[collection:hybrid] local_lm_fallback done
+[collection:hybrid] local_newton_ls_fallback done
+[collection:hybrid] local_fallback_only done

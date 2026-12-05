@@ -1,0 +1,19 @@
+[Bounded shell log: starts with retained pre-spill tail; 8 MiB total cap, then further output is omitted. Not a full-output archive.]
+numpy/linalg/_linalg.py:2767: RuntimeWarning: overflow encountered in dot
+  sqnorm = x.dot(x)
+numpy/linalg/_linalg.py:2767: RuntimeWarning: overflow encountered in dot
+  sqnorm = x.dot(x)
+tasks 660 seconds 1682
+orig_lm                      runs  66 errors 0 charged!=raw   0 raw>500   0 max_raw 500
+orig_krylov_lm               runs  66 errors 0 charged!=raw   0 raw>500   0 max_raw 500
+l3_lm                        runs  66 errors 0 charged!=raw   0 raw>500   0 max_raw 500
+l3_krylov_lm                 runs  66 errors 0 charged!=raw   0 raw>500   0 max_raw 500
+l3_portfolio                 runs  66 errors 0 charged!=raw   0 raw>500   0 max_raw 500
+orig_pseudo_arclength        runs  66 errors 0 charged!=raw   0 raw>500   0 max_raw 476
+l3_pseudo_arclength          runs  66 errors 0 charged!=raw   0 raw>500   0 max_raw 500
+l3_branch_pseudo_arclength   runs  66 errors 0 charged!=raw   0 raw>500   0 max_raw 500
+l3_certified_box             runs  66 errors 0 charged!=raw   0 raw>500   0 max_raw 500
+l3_framework_hybrid          runs  66 errors 0 charged!=raw   0 raw>500   0 max_raw 500
+
+
+[Process exited with code 0]

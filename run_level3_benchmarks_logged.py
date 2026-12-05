@@ -5,6 +5,7 @@ import json
 import math
 import time
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -94,6 +95,8 @@ class EvalContext:
         self.budget = budget
         self.nfev = 0
         self.njev = 0
+        self._cached_F: dict[bytes, np.ndarray] = {}
+        self._cached_J: dict[bytes, np.ndarray] = {}
 
     def _sentinel_vector(self) -> np.ndarray:
         return np.full(self.problem.n, BUDGET_SENTINEL, dtype=float)
@@ -106,14 +109,50 @@ class EvalContext:
         if self.budget is not None and not self.budget.consume():
             return self._sentinel_vector()
         self.nfev += 1
-        return np.asarray(self.problem.f(arr), dtype=float)
+        value = np.asarray(self.problem.f(arr), dtype=float)
+        self._cached_F[arr.tobytes()] = value.copy()  # bounded by the charged-call budget
+        return value
 
     def J(self, x: np.ndarray) -> np.ndarray:
         arr = np.asarray(x, dtype=float)
         if self.budget is not None and not self.budget.consume():
             return self._sentinel_jacobian()
         self.njev += 1
-        return np.asarray(self.problem.j(arr), dtype=float)
+        value = np.asarray(self.problem.j(arr), dtype=float)
+        self._remember(self._cached_J, arr, value, 4)
+        return value
+
+    @staticmethod
+    def _remember(store: dict, x: np.ndarray, value: np.ndarray, keep: int) -> None:
+        store[x.tobytes()] = value.copy()
+        while len(store) > keep:
+            store.pop(next(iter(store)))
+
+    def measures(self, x: np.ndarray) -> tuple[float, float, float]:
+        """Residual norm, stationarity measure and merit at x.
+
+        Values already computed at x in this context are reused; every other
+        evaluation is charged to the shared F/J budget.  Once the budget is
+        spent, a quantity that was never computed is reported as infinite; it
+        is not evaluated outside the counter.
+        """
+        arr = np.asarray(x, dtype=float)
+        key = arr.tobytes()
+        inf = float("inf")
+        try:
+            F = self._cached_F.get(key)
+            if F is None:
+                if self.budget is not None and self.budget.remaining() <= 0:
+                    return inf, inf, inf
+                F = self.F(arr)
+            J = self._cached_J.get(key)
+            if J is None:
+                if self.budget is not None and self.budget.remaining() <= 0:
+                    return norm2(F), inf, phi_from_residual(F)
+                J = self.J(arr)
+            return norm2(F), norm2(J.T @ F), phi_from_residual(F)
+        except Exception:
+            return inf, inf, inf
 
 
 class ResidualContext:
@@ -295,7 +334,7 @@ def problem_measures(problem: Problem, x: np.ndarray) -> tuple[float, float, flo
 
 def reported_measures(ctx: EvalContext | ResidualContext, x: np.ndarray) -> tuple[float, float, float]:
     if isinstance(ctx, EvalContext):
-        return problem_measures(ctx.problem, x)
+        return ctx.measures(x)
     return final_measures(ctx, x)
 
 
@@ -393,6 +432,123 @@ class KrawczykReport:
     margin: float
     y: np.ndarray
     radius_image: np.ndarray
+
+
+@dataclass(frozen=True)
+class HybridConfig:
+    method_name: str = "l3_framework_hybrid"
+    enable_fast_lm: bool = True
+    enable_radial: bool = True
+    enable_early_seeds: bool = True
+    enable_local: bool = True
+    enable_escape: bool = True
+    enable_restarts: bool = True
+    enable_branch: bool = True
+    enable_box: bool = True
+    budget_reserve_scale: float = 1.0
+    budget_reserve_cap_fraction: float = 0.45
+    radial_stage_cap_low: int = 45
+    radial_stage_cap_high: int = 75
+    radial_stage_cap_very_high: int = 90
+    radial_max_selected_low: int = 3
+    radial_max_selected_high: int = 4
+    early_seed_max_low: int = 3
+    early_seed_max_high: int = 2
+    restart_atlas_max_low: int = 6
+    restart_atlas_max_high: int = 10
+    restart_screen_selected_high: int = 4
+    restart_screen_selected_very_high: int = 3
+    # Candidate collection of the local contract solves launched by the
+    # controller.  ``None`` keeps the default four-family portfolio.
+    local_portfolio: tuple[str, ...] | None = None
+
+
+@dataclass(frozen=True)
+class ContractMechanism:
+    """Acceptance and selection rules of the contract layer.
+
+    The default instance is the mechanism described in the paper.  The other
+    instances are used only by the mechanism ablation in
+    ``run_contract_ablation.py``: they keep the action generators, the stage
+    schedule, and the budget rules fixed and replace the contract tests.
+    """
+
+    name: str = "contract"
+    # "contract": sufficient decrease against the certified exposure;
+    # "descent": plain monotone decrease of the merit function;
+    # "none": no acceptance test.
+    accept_rule: str = "contract"
+    # Rank LM-type candidates by certified net exposure per step-size proxy.
+    rank_by_exposure: bool = True
+    # Discard candidates with nonpositive certified net exposure before any
+    # trial residual is evaluated.
+    screen_by_exposure: bool = True
+
+
+DEFAULT_MECHANISM = ContractMechanism()
+_ACTIVE_MECHANISM = DEFAULT_MECHANISM
+
+
+def active_mechanism() -> ContractMechanism:
+    return _ACTIVE_MECHANISM
+
+
+@contextmanager
+def use_mechanism(mechanism: ContractMechanism):
+    """Run the enclosed solver calls with an ablated contract mechanism."""
+    global _ACTIVE_MECHANISM
+    previous = _ACTIVE_MECHANISM
+    _ACTIVE_MECHANISM = mechanism
+    try:
+        yield mechanism
+    finally:
+        _ACTIVE_MECHANISM = previous
+
+
+def trial_was_charged(ctx) -> bool:
+    """False when the last trial evaluation returned a budget sentinel."""
+    base = ctx.base if isinstance(ctx, ResidualContext) else ctx
+    budget = getattr(base, "budget", None)
+    return budget is None or not budget.exhausted
+
+
+def ablated_accept(mechanism: ContractMechanism, ctx, phin: float, actual: float) -> bool:
+    """Acceptance rules that replace the contract test in the mechanism ablation."""
+    if mechanism.accept_rule == "descent":
+        return bool(np.isfinite(phin) and actual > 0.0)
+    if mechanism.accept_rule == "none":
+        return bool(np.isfinite(phin) and trial_was_charged(ctx))
+    raise ValueError(f"unknown acceptance rule: {mechanism.accept_rule}")
+
+
+def contract_quantities(
+    F: np.ndarray,
+    J: np.ndarray,
+    g: np.ndarray,
+    s: np.ndarray,
+    mu: float,
+    rho: float = 1.0,
+) -> dict:
+    """Contract data of a given step, computed as in ``make_l3_contract_candidate``."""
+    M = max(spectral_norm(J), 1.0e-12)
+    A = M * M + max(mu, 0.0)
+    chi = norm2(g)
+    lin = F + J @ s
+    Dlin = float(np.dot(F, F) - np.dot(lin, lin))
+    E_stat = rho * chi * chi / A
+    E_mu = mu * float(np.dot(s, s))
+    E = max(Dlin, E_stat, E_mu, 0.0)
+    lin_loss = max(E_stat - Dlin, 0.0) + max(E_mu - Dlin, 0.0)
+    return {
+        "E": float(E),
+        "lin_loss": float(lin_loss),
+        "A": float(A),
+        "rho": float(rho),
+        "Dlin": float(Dlin),
+        "E_stat": float(E_stat),
+        "E_mu": float(E_mu),
+        "step_norm": norm2(s),
+    }
 
 
 def box_sample_points(center: np.ndarray, radius: np.ndarray, max_points: int = 256) -> list[np.ndarray]:
@@ -625,13 +781,21 @@ def original_lm(
     krylov_dim: int = 5,
     budget: EvalBudget | None = None,
     min_budget_remaining: int = 0,
+    log_contracts: bool = False,
 ) -> dict:
+    # ``log_contracts`` records every accepted step as a contract record.  The
+    # gain-ratio test below, actual >= 1e-4 * (Dlin / 2), is the contract test
+    # actual >= eta * E with eta = 5e-5 and E = Dlin (Lemma 1 of the manuscript).
+    # Logging does not change the iteration.
     t0 = time.perf_counter()
     ctx = EvalContext(problem, budget)
     x = np.asarray(x0, dtype=float).copy()
     mu = 1.0e-3
     accepted = rejected = linear_solves = 0
     status = "max_iter"
+    mechanism = active_mechanism()
+    contract_trace: list[dict] = []
+    tried_candidate_counts: Counter[str] = Counter()
     for it in range(max_iter):
         if budget is not None and budget.exhausted:
             status = "budget_exhausted"
@@ -656,7 +820,9 @@ def original_lm(
             break
         JTJ = J.T @ J
         accepted_step = False
-        for _ in range(30):
+        iter_trial_evals = 0
+        for inner in range(30):
+            step_rho = 1.0
             if krylov:
                 V = krylov_basis(JTJ, g, krylov_dim)
                 if V.shape[1] == 0:
@@ -666,6 +832,7 @@ def original_lm(
                     h = V.T @ g
                     y, _ = safe_solve(B.T @ B + mu * np.eye(V.shape[1]), -h)
                     s = V @ y
+                    step_rho = min(1.0, float(np.dot(h, h)) / max(chi * chi, 1.0e-300))
             else:
                 s, _ = safe_solve(JTJ + mu * np.eye(JTJ.shape[0]), -g)
             linear_solves += 1
@@ -680,7 +847,38 @@ def original_lm(
             phin = phi_from_residual(Fn)
             actual = ph - phin
             rho = actual / max(pred, 1.0e-300)
-            if np.isfinite(phin) and rho >= 1.0e-4:
+            accept = bool(np.isfinite(phin) and rho >= 1.0e-4)
+            if mechanism.accept_rule != "contract":
+                accept = ablated_accept(mechanism, ctx, phin, actual)
+            if log_contracts:
+                iter_trial_evals += 1
+                tried_candidate_counts["lm_ratio"] += 1
+            if accept:
+                if log_contracts:
+                    quantities = contract_quantities(F, J, g, s, mu, step_rho)
+                    contract_trace.append(
+                        {
+                            "iter": it,
+                            "bt": inner,
+                            "candidate": "lm_ratio",
+                            "accepted_index": accepted + 1,
+                            "eta": 5.0e-5,
+                            "actual_decrease": float(actual),
+                            "threshold": float(1.0e-4 * pred),
+                            "a_weight": contract_step_weight(quantities["E"], chi),
+                            "phi_before": float(ph),
+                            "phi_after": float(phin),
+                            "residual_before": float(r),
+                            "residual_after": norm2(Fn),
+                            "chi_before": float(chi),
+                            "mu": float(mu),
+                            "net": float(quantities["E"] - quantities["lin_loss"]),
+                            "eff": float(actual / max(quantities["E"], 1.0e-300)),
+                            "trial_evals_iter": iter_trial_evals,
+                            "tried_iter": ["lm_ratio"] * iter_trial_evals,
+                            **quantities,
+                        }
+                    )
                 x = x + s
                 accepted += 1
                 accepted_step = True
@@ -717,6 +915,7 @@ def original_lm(
         njev=ctx.njev,
         linear_solves=linear_solves,
         elapsed=time.perf_counter() - t0,
+        extra=contract_log_extra(contract_trace, None, tried_candidate_counts) if log_contracts else None,
     )
 
 
@@ -888,6 +1087,7 @@ def l3_solve_context(
     contract_trace: list[dict] = []
     tried_candidate_counts: Counter[str] = Counter()
     initial_phi: float | None = None
+    mechanism = active_mechanism()
     for it in range(max_iter):
         budget = getattr(ctx, "budget", None)
         if budget is not None and budget.exhausted:
@@ -947,7 +1147,10 @@ def l3_solve_context(
                             phin = phi_from_residual(Fn)
                             actual = ph - phin
                             threshold = eta * E
-                            if np.isfinite(phin) and actual >= threshold:
+                            accept = bool(np.isfinite(phin) and actual >= threshold)
+                            if mechanism.accept_rule != "contract":
+                                accept = ablated_accept(mechanism, ctx, phin, actual)
+                            if accept:
                                 phi_before = ph
                                 x = xn
                                 accepted += 1
@@ -977,6 +1180,8 @@ def l3_solve_context(
                                         "Dlin": float("nan"),
                                         "E_stat": float("nan"),
                                         "E_mu": 0.0,
+                                        "alpha": float(alpha),
+                                        "M_hat": max(spectral_norm(J), 1.0e-12),
                                         "step_norm": norm2(s),
                                         "net": float(E),
                                         "eff": float(actual / max(E, 1.0e-300)),
@@ -990,30 +1195,35 @@ def l3_solve_context(
                     if accepted_step:
                         break
 
-            pool: list[tuple[float, ContractCandidate]] = []
-            for cand in candidates:
+            pool: list[tuple[float, tuple[int, int], ContractCandidate]] = []
+            for family_index, cand in enumerate(candidates):
                 if cand == "newton_ls":
                     continue
                 if cand in {"lm", "krylov", "fallback"}:
                     scales = (0.01, 0.1, 1.0, 10.0, 100.0)
                 else:
                     scales = (1.0,)
-                for scale in scales:
+                for scale_index, scale in enumerate(scales):
                     mu = 0.0 if cand == "newton" else local_sigma * scale
                     contract = make_l3_contract_candidate(F, J, g, mu, cand)
                     linear_solves += contract.linear_solves
-                    if contract.E <= 0.0 or not np.all(np.isfinite(contract.s)):
+                    if not np.all(np.isfinite(contract.s)):
                         continue
                     net = contract.net
-                    if net <= 0.0:
+                    if mechanism.screen_by_exposure and (contract.E <= 0.0 or net <= 0.0):
                         continue
                     # Prefer large certified net exposure but avoid very large
                     # steps that are likely to spend trial residuals.
                     score = net / max(1.0, contract.step_norm)
-                    pool.append((score, contract))
-            pool.sort(key=lambda item: item[0], reverse=True)
+                    pool.append((score, (scale_index, family_index), contract))
+            if mechanism.rank_by_exposure:
+                pool.sort(key=lambda item: item[0], reverse=True)
+            else:
+                # Contract-free order used by the mechanism ablation: smallest
+                # damping first, families in their listed order.
+                pool.sort(key=lambda item: item[1])
 
-            for _, contract in pool[:max_candidate_evals]:
+            for _, _, contract in pool[:max_candidate_evals]:
                 s = contract.s
                 E = contract.E
                 lin_loss = contract.lin_loss
@@ -1026,7 +1236,10 @@ def l3_solve_context(
                 phin = phi_from_residual(Fn)
                 actual = ph - phin
                 threshold = max(eta * (E - lin_loss), 0.0)
-                if np.isfinite(phin) and actual >= threshold:
+                accept = bool(np.isfinite(phin) and actual >= threshold)
+                if mechanism.accept_rule != "contract":
+                    accept = ablated_accept(mechanism, ctx, phin, actual)
+                if accept:
                     phi_before = ph
                     x = xn
                     accepted += 1
@@ -1143,6 +1356,34 @@ def l3_local(
         ctx,
         x0,
         method_name=variant,
+        problem_name=problem.name,
+        start_id=start_id,
+        portfolio=portfolio,
+        max_iter=120 if very_high_dim else 200,
+        max_backtracks=12 if very_high_dim else 30,
+        max_candidate_evals=5 if very_high_dim else 8,
+    )
+
+
+def l3_local_portfolio(
+    problem: Problem,
+    x0: np.ndarray,
+    start_id: int,
+    portfolio: tuple[str, ...],
+    method_name: str,
+    budget: EvalBudget | None = None,
+) -> dict:
+    """Local contract solver with an arbitrary candidate collection.
+
+    Uses the same iteration caps as ``l3_local``; only the collection of
+    candidate generators changes.  Used by the action-collection ablation.
+    """
+    ctx = EvalContext(problem, budget)
+    very_high_dim = problem.n >= 100
+    return l3_solve_context(
+        ctx,
+        x0,
+        method_name=method_name,
         problem_name=problem.name,
         start_id=start_id,
         portfolio=portfolio,
@@ -1458,7 +1699,7 @@ def pseudo_arclength_homotopy(
         nfev = ctx.nfev + endpoint["nfev"]
         njev = ctx.njev + endpoint["njev"]
     else:
-        residual, chi, ph = problem_measures(problem, z[:-1])
+        residual, chi, ph = ctx.measures(z[:-1])
         x_norm = norm2(z[:-1])
         final_x = z[:-1].copy()
         nfev = ctx.nfev
@@ -1511,6 +1752,7 @@ def l3_corrector_state(
     sigma = 1.0e-4
     rejected = 0
     linear_solves = 0
+    mechanism = active_mechanism()
     for it in range(max_iter):
         A = aug.F(z)
         JA = aug.J(z)
@@ -1529,7 +1771,9 @@ def l3_corrector_state(
                 linear_solves += contract.linear_solves
                 E = contract.E
                 lin_loss = contract.lin_loss
-                if E <= 0.0 or not np.all(np.isfinite(contract.s)):
+                if not np.all(np.isfinite(contract.s)):
+                    continue
+                if mechanism.screen_by_exposure and E <= 0.0:
                     continue
                 zn = z + contract.s
                 An = aug.F(zn)
@@ -1540,7 +1784,10 @@ def l3_corrector_state(
                 iter_tried.append(contract.name)
                 if contract_tried_counts is not None:
                     contract_tried_counts[contract.name] += 1
-                if phin <= ph - 1.0e-4 * E + 1.0e-4 * lin_loss:
+                accept = bool(phin <= ph - 1.0e-4 * E + 1.0e-4 * lin_loss)
+                if mechanism.accept_rule != "contract":
+                    accept = ablated_accept(mechanism, aug, phin, actual)
+                if accept:
                     z = zn
                     ok_step = True
                     if contract_trace is not None:
@@ -1819,6 +2066,41 @@ def hybrid_seed_atlas(problem: Problem, x0: np.ndarray, max_seeds: int = 8) -> l
     return seeds[:max_seeds]
 
 
+def radial_contract_seed_atlas(
+    problem: Problem,
+    x0: np.ndarray,
+    anchor: np.ndarray | None = None,
+    *,
+    max_seeds: int | None = 4,
+) -> list[np.ndarray]:
+    n = problem.n
+    sources = [np.asarray(x0, dtype=float).reshape(n)]
+    if anchor is not None:
+        sources.append(np.asarray(anchor, dtype=float).reshape(n))
+    fractions = (0.001, 0.005, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5)
+    seeds: list[np.ndarray] = []
+    seen: set[tuple[float, ...]] = set()
+
+    def add(v: np.ndarray) -> None:
+        arr = np.asarray(v, dtype=float).reshape(n)
+        if not np.all(np.isfinite(arr)) or norm2(arr) > MAX_NORM:
+            return
+        if norm2(arr) <= 1.0e-14:
+            return
+        key = tuple(np.round(arr, 10))
+        if key in seen:
+            return
+        seen.add(key)
+        seeds.append(arr.copy())
+
+    for source in sources:
+        if norm2(source) <= 1.0e-14:
+            continue
+        for frac in fractions:
+            add(frac * source)
+    return seeds if max_seeds is None else seeds[:max_seeds]
+
+
 def certify_candidate(
     problem: Problem,
     x: np.ndarray,
@@ -1871,6 +2153,34 @@ def screen_seed_atlas(
     chosen = sorted(scored[:max_selected], key=lambda item: item[2])
     summary = ",".join(f"s{idx}:r={residual:.1e}" for _, residual, idx, _ in chosen)
     return [seed for _, _, _, seed in chosen], ctx.nfev, ctx.njev, summary
+
+
+def screen_radial_seed_atlas(
+    problem: Problem,
+    seeds: list[np.ndarray],
+    max_selected: int,
+    budget: EvalBudget | None = None,
+) -> tuple[list[np.ndarray], int, int, str]:
+    if not seeds:
+        return [], 0, 0, ""
+    ctx = EvalContext(problem, budget)
+    scored: list[tuple[float, float, float, int, np.ndarray]] = []
+    for idx, seed in enumerate(seeds):
+        if budget is not None and budget.exhausted:
+            break
+        residual, chi, _ = final_measures(ctx, seed)
+        if not np.isfinite(residual):
+            continue
+        seed_norm = max(norm2(seed), 1.0e-14)
+        # Small nonzero contractions often expose roots hidden behind far-start
+        # stationary traps.  Rank by residual, but penalize vanishingly small
+        # starts and prefer seeds with useful first-order motion on ties.
+        score = residual + 1.0e-9 / seed_norm - 1.0e-10 * math.log1p(min(chi, 1.0e300))
+        scored.append((score, residual, chi, idx, seed))
+    scored.sort(key=lambda item: item[0])
+    chosen = scored[:max_selected]
+    summary = ",".join(f"r{idx}:res={residual:.1e},chi={chi:.1e}" for _, residual, chi, idx, _ in chosen)
+    return [seed for _, _, _, _, seed in chosen], ctx.nfev, ctx.njev, summary
 
 
 def l3_escape_seed_atlas(
@@ -2047,13 +2357,19 @@ def l3_framework_hybrid(
     x0: np.ndarray,
     start_id: int,
     budget: EvalBudget | None = None,
+    config: HybridConfig | None = None,
 ) -> dict:
     t0 = time.perf_counter()
+    if config is None:
+        config = HybridConfig()
     x0 = np.asarray(x0, dtype=float)
     high_dim = problem.n >= 30
     very_high_dim = problem.n >= 100
-    allow_branch = problem.n <= 25
-    allow_box = problem.n <= 12
+    stage_portfolio = config.local_portfolio or (
+        ("newton_ls", "krylov", "lm", "fallback") if high_dim else ("newton_ls", "lm", "krylov", "fallback")
+    )
+    allow_branch = config.enable_branch and problem.n <= 25
+    allow_box = config.enable_box and problem.n <= 12
     best_x = x0.copy()
     best_res = float("inf")
     best_chi = float("inf")
@@ -2062,12 +2378,19 @@ def l3_framework_hybrid(
     best_key = (-1, -float("inf"))
     accepted = rejected = linear_solves = iters = 0
     nfev = njev = 0
-    seed_runs = escape_runs = certification_checks = krawczyk_hits = 0
+    seed_runs = escape_runs = radial_runs = certification_checks = krawczyk_hits = 0
     component_statuses: list[str] = []
     final_stage = "unresolved"
     contract_trace: list[dict] = []
     contract_accept_counts: Counter[str] = Counter()
     contract_tried_counts: Counter[str] = Counter()
+
+    def reserve(units: int) -> int:
+        scaled = max(0, int(math.ceil(units * max(config.budget_reserve_scale, 0.0))))
+        if budget is None:
+            return scaled
+        cap = max(0, int(math.floor(budget.max_units * max(config.budget_reserve_cap_fraction, 0.0))))
+        return min(scaled, cap)
 
     def consider(status: str, x: np.ndarray, residual: float, chi: float, ph: float) -> None:
         nonlocal best_x, best_res, best_chi, best_phi, best_status, best_key
@@ -2123,12 +2446,12 @@ def l3_framework_hybrid(
             start_id=start_id,
             max_iter=35 if very_high_dim else (35 if high_dim else 30),
             sigma0=1.0e-8,
-            portfolio=("newton_ls", "krylov", "lm", "fallback") if high_dim else ("newton_ls", "lm", "krylov", "fallback"),
+            portfolio=stage_portfolio,
             root_tol=ROOT_TOL,
             allow_stationary_trap=False,
             max_backtracks=4 if very_high_dim else (5 if high_dim else 7),
             max_candidate_evals=3 if high_dim else 4,
-            min_budget_remaining=80 if high_dim else 50,
+            min_budget_remaining=reserve(80 if high_dim else 50),
         )
         absorb(polished, f"{stage}_polish")
 
@@ -2162,7 +2485,7 @@ def l3_framework_hybrid(
         if is_approx_root_candidate(best_res, best_x) and status not in SUCCESS_STATUSES:
             status = "approx_root"
         return base_result(
-            method="l3_framework_hybrid",
+            method=config.method_name,
             problem=problem.name,
             start_id=start_id,
             status=status,
@@ -2182,20 +2505,22 @@ def l3_framework_hybrid(
                 "component_statuses": ";".join(component_statuses),
                 "seed_runs": seed_runs,
                 "escape_runs": escape_runs,
+                "radial_runs": radial_runs,
                 "certification_checks": certification_checks,
                 "krawczyk_hits": krawczyk_hits,
                 **contract_log_extra(contract_trace, contract_accept_counts, contract_tried_counts),
             },
         )
 
-    if problem.has_root and (budget is None or budget.remaining() > 12):
+    if config.enable_fast_lm and problem.has_root and (budget is None or budget.remaining() > 12):
         fast_lm = original_lm(
             problem,
             x0,
             start_id,
             max_iter=70 if high_dim else 45,
             budget=budget,
-            min_budget_remaining=180 if high_dim else 120,
+            min_budget_remaining=reserve(180 if high_dim else 120),
+            log_contracts=True,
         )
         absorb(fast_lm, "fast_lm")
         if row_has_usable_root(fast_lm):
@@ -2214,9 +2539,70 @@ def l3_framework_hybrid(
                 settle_near_candidate(best_x, best_res, "fast_lm_near")
                 return finish("fast_lm_near")
 
+    if (
+        config.enable_radial
+        and problem.has_root
+        and np.isfinite(best_res)
+        and best_res <= (1.0 if high_dim else 10.0)
+        and (budget is None or budget.remaining() > (90 if high_dim else 45))
+    ):
+        radial_seeds = radial_contract_seed_atlas(
+            problem,
+            x0,
+            best_x if np.isfinite(best_res) else None,
+            max_seeds=None,
+        )
+        radial_seeds, dnfev, dnjev, radial_summary = screen_radial_seed_atlas(
+            problem,
+            radial_seeds,
+            max_selected=config.radial_max_selected_high if high_dim else config.radial_max_selected_low,
+            budget=budget,
+        )
+        nfev += dnfev
+        njev += dnjev
+        if radial_summary:
+            component_statuses.append(f"radial_probe:{radial_summary}")
+        for seed in radial_seeds:
+            if budget is not None and budget.remaining() <= (45 if high_dim else 25):
+                break
+            radial_runs += 1
+            remaining_before = budget.remaining() if budget is not None else None
+            stage_cap = (
+                config.radial_stage_cap_very_high
+                if very_high_dim
+                else (config.radial_stage_cap_high if high_dim else config.radial_stage_cap_low)
+            )
+            min_remaining = reserve(35 if high_dim else 20)
+            if remaining_before is not None:
+                min_remaining = max(min_remaining, remaining_before - stage_cap)
+            radial_ctx = EvalContext(problem, budget)
+            radial = l3_solve_context(
+                radial_ctx,
+                seed,
+                method_name="internal_hybrid_radial",
+                problem_name=problem.name,
+                start_id=start_id,
+                max_iter=85 if very_high_dim else (80 if high_dim else 45),
+                sigma0=1.0e-4,
+                portfolio=stage_portfolio,
+                root_tol=ROOT_TOL,
+                allow_stationary_trap=False,
+                max_backtracks=5 if high_dim else 7,
+                max_candidate_evals=3 if high_dim else 4,
+                min_budget_remaining=min_remaining,
+            )
+            absorb(radial, f"radial{radial_runs}")
+            if row_has_usable_root(radial):
+                settle_near_candidate(np.asarray(radial["final_x"], dtype=float), float(radial["final_residual"]), f"radial{radial_runs}")
+                return finish(f"radial{radial_runs}")
+
     early_seed_keys: set[tuple[float, ...]] = set()
-    if problem.has_root and (budget is None or budget.remaining() > 80):
-        early_seeds = hybrid_seed_atlas(problem, x0, max_seeds=2 if high_dim else 3)
+    if config.enable_early_seeds and problem.has_root and (budget is None or budget.remaining() > 80):
+        early_seeds = hybrid_seed_atlas(
+            problem,
+            x0,
+            max_seeds=config.early_seed_max_high if high_dim else config.early_seed_max_low,
+        )
         for seed in early_seeds:
             if budget is not None and budget.remaining() <= (45 if high_dim else 35):
                 break
@@ -2228,7 +2614,8 @@ def l3_framework_hybrid(
                 start_id,
                 max_iter=45 if high_dim else 45,
                 budget=budget,
-                min_budget_remaining=45 if high_dim else 30,
+                min_budget_remaining=reserve(45 if high_dim else 30),
+                log_contracts=True,
             )
             absorb(seed_lm, f"early_seed{seed_runs}_lm")
             if row_has_usable_root(seed_lm):
@@ -2239,30 +2626,32 @@ def l3_framework_hybrid(
                 )
                 return finish(f"early_seed{seed_runs}_lm")
 
-    local_ctx = EvalContext(problem, budget)
-    local = l3_solve_context(
-        local_ctx,
-        x0,
-        method_name="internal_hybrid_local",
-        problem_name=problem.name,
-        start_id=start_id,
-        max_iter=12 if very_high_dim else (16 if high_dim else 30),
-        portfolio=("newton_ls", "krylov", "lm", "fallback") if high_dim else ("newton_ls", "lm", "krylov", "fallback"),
-        max_backtracks=3 if very_high_dim else (4 if high_dim else 7),
-        max_candidate_evals=2 if high_dim else 3,
-        min_budget_remaining=145 if high_dim else 90,
-    )
-    absorb(local, "local")
-    if row_has_usable_root(local):
-        settle_near_candidate(np.asarray(local["final_x"], dtype=float), float(local["final_residual"]), "local")
-        return finish("local")
+    local: dict | None = None
+    if config.enable_local:
+        local_ctx = EvalContext(problem, budget)
+        local = l3_solve_context(
+            local_ctx,
+            x0,
+            method_name="internal_hybrid_local",
+            problem_name=problem.name,
+            start_id=start_id,
+            max_iter=12 if very_high_dim else (16 if high_dim else 30),
+            portfolio=stage_portfolio,
+            max_backtracks=3 if very_high_dim else (4 if high_dim else 7),
+            max_candidate_evals=2 if high_dim else 3,
+            min_budget_remaining=reserve(145 if high_dim else 90),
+        )
+        absorb(local, "local")
+        if row_has_usable_root(local):
+            settle_near_candidate(np.asarray(local["final_x"], dtype=float), float(local["final_residual"]), "local")
+            return finish("local")
 
-    local_res = float(local["final_residual"])
+    local_res = float(local["final_residual"]) if local is not None else best_res
     branch_first = (
         allow_branch
         and problem.n <= 4
         and local_res > 2.0
-        and str(local["status"]) in {"certificate_fail", "stationary_nonroot", "max_iter"}
+        and (local is not None and str(local["status"]) in {"certificate_fail", "stationary_nonroot", "max_iter"})
     )
     box_already_run = False
 
@@ -2281,6 +2670,8 @@ def l3_framework_hybrid(
             return finish("branch")
 
     if (
+        config.enable_escape
+        and
         problem.has_root
         and best_status in {"stationary_nonroot", "certificate_fail", "max_iter", "framework_unresolved"}
         and best_res > APPROX_ROOT_TOL
@@ -2308,79 +2699,87 @@ def l3_framework_hybrid(
                 method_name="internal_hybrid_escape",
                 problem_name=problem.name,
                 start_id=start_id,
-                max_iter=70 if high_dim else 50,
-                portfolio=("newton_ls", "krylov", "lm", "fallback") if high_dim else ("newton_ls", "lm", "krylov", "fallback"),
-                root_tol=ROOT_TOL,
-                allow_stationary_trap=False,
-                max_backtracks=5 if high_dim else 7,
-                max_candidate_evals=4 if high_dim else 3,
-                min_budget_remaining=70 if high_dim else 45,
-            )
+            max_iter=70 if high_dim else 50,
+            portfolio=stage_portfolio,
+            root_tol=ROOT_TOL,
+            allow_stationary_trap=False,
+            max_backtracks=5 if high_dim else 7,
+            max_candidate_evals=4 if high_dim else 3,
+            min_budget_remaining=reserve(70 if high_dim else 45),
+        )
             absorb(escaped, f"escape{escape_runs}")
             if row_has_usable_root(escaped):
                 settle_near_candidate(np.asarray(escaped["final_x"], dtype=float), float(escaped["final_residual"]), f"escape{escape_runs}")
                 return finish(f"escape{escape_runs}")
 
-    seeds = hybrid_seed_atlas(problem, x0, max_seeds=10 if high_dim else 6)
-    if high_dim:
-        seeds, dnfev, dnjev, probe_summary = screen_seed_atlas(
+    if config.enable_restarts:
+        seeds = hybrid_seed_atlas(
             problem,
-            seeds,
-            max_selected=3 if very_high_dim else 4,
-            budget=budget,
+            x0,
+            max_seeds=config.restart_atlas_max_high if high_dim else config.restart_atlas_max_low,
         )
-        nfev += dnfev
-        njev += dnjev
-        if probe_summary:
-            component_statuses.append(f"seed_probe:{probe_summary}")
+        if high_dim:
+            seeds, dnfev, dnjev, probe_summary = screen_seed_atlas(
+                problem,
+                seeds,
+                max_selected=config.restart_screen_selected_very_high
+                if very_high_dim
+                else config.restart_screen_selected_high,
+                budget=budget,
+            )
+            nfev += dnfev
+            njev += dnjev
+            if probe_summary:
+                component_statuses.append(f"seed_probe:{probe_summary}")
 
-    for seed in seeds:
-        if budget is not None and budget.exhausted:
-            break
-        if tuple(np.round(seed, 10)) in early_seed_keys:
-            continue
-        seed_runs += 1
-        seed_lm = original_lm(
-            problem,
-            seed,
-            start_id,
-            max_iter=60 if high_dim else 40,
-            budget=budget,
-            min_budget_remaining=55 if high_dim else 35,
-        )
-        absorb(seed_lm, f"seed{seed_runs}_lm")
-        if row_has_usable_root(seed_lm):
-            settle_near_candidate(np.asarray(seed_lm["final_x"], dtype=float), float(seed_lm["final_residual"]), f"seed{seed_runs}_lm")
-            return finish(f"seed{seed_runs}_lm")
-        if budget is not None and budget.remaining() <= 10:
-            break
-        seed_ctx = EvalContext(problem, budget)
-        seeded = l3_solve_context(
-            seed_ctx,
-            seed,
-            method_name="internal_hybrid_seed",
-            problem_name=problem.name,
-            start_id=start_id,
-            max_iter=40 if very_high_dim else (45 if high_dim else 40),
-            portfolio=("newton_ls", "krylov", "lm", "fallback") if high_dim else ("newton_ls", "lm", "krylov", "fallback"),
-            max_backtracks=4 if very_high_dim else (5 if high_dim else 7),
-            max_candidate_evals=3,
-            min_budget_remaining=30 if high_dim else 20,
-        )
-        absorb(seeded, f"seed{seed_runs}")
-        if row_has_usable_root(seeded):
-            settle_near_candidate(np.asarray(seeded["final_x"], dtype=float), float(seeded["final_residual"]), f"seed{seed_runs}")
-            return finish(f"seed{seed_runs}")
-        # Stop spending cheap restarts once several unrelated anchors have all
-        # certified the same nonzero stationarity pattern.
-        if seed_runs >= 3 and best_status == "stationary_nonroot" and best_res > 1.0e-3:
-            break
+        for seed in seeds:
+            if budget is not None and budget.exhausted:
+                break
+            if tuple(np.round(seed, 10)) in early_seed_keys:
+                continue
+            seed_runs += 1
+            seed_lm = original_lm(
+                problem,
+                seed,
+                start_id,
+                max_iter=60 if high_dim else 40,
+                budget=budget,
+                min_budget_remaining=reserve(55 if high_dim else 35),
+                log_contracts=True,
+            )
+            absorb(seed_lm, f"seed{seed_runs}_lm")
+            if row_has_usable_root(seed_lm):
+                settle_near_candidate(np.asarray(seed_lm["final_x"], dtype=float), float(seed_lm["final_residual"]), f"seed{seed_runs}_lm")
+                return finish(f"seed{seed_runs}_lm")
+            if budget is not None and budget.remaining() <= 10:
+                break
+            seed_ctx = EvalContext(problem, budget)
+            seeded = l3_solve_context(
+                seed_ctx,
+                seed,
+                method_name="internal_hybrid_seed",
+                problem_name=problem.name,
+                start_id=start_id,
+                max_iter=40 if very_high_dim else (45 if high_dim else 40),
+                portfolio=stage_portfolio,
+                max_backtracks=4 if very_high_dim else (5 if high_dim else 7),
+                max_candidate_evals=3,
+                min_budget_remaining=reserve(30 if high_dim else 20),
+            )
+            absorb(seeded, f"seed{seed_runs}")
+            if row_has_usable_root(seeded):
+                settle_near_candidate(np.asarray(seeded["final_x"], dtype=float), float(seeded["final_residual"]), f"seed{seed_runs}")
+                return finish(f"seed{seed_runs}")
+            # Stop spending cheap restarts once several unrelated anchors have all
+            # certified the same nonzero stationarity pattern.
+            if seed_runs >= 3 and best_status == "stationary_nonroot" and best_res > 1.0e-3:
+                break
 
     if best_status not in SUCCESS_STATUSES and is_asymptotic_escape(best_x, best_res, best_chi):
         if try_branch_search("branch_escape_fallback", min(12, BRANCH_MAX_STATES), min(120, BRANCH_MAX_STEPS)):
             return finish("branch_escape_fallback")
 
-    if problem.n == 1 and best_status not in SUCCESS_STATUSES:
+    if allow_box and problem.n == 1 and best_status not in SUCCESS_STATUSES:
         box = l3_certified_box_search(problem, x0, start_id, max_boxes=40, budget=budget)
         box_already_run = True
         absorb(box, "box")
@@ -2978,8 +3377,47 @@ def attach_budget_metadata(row: dict, budget: EvalBudget, x0: np.ndarray) -> dic
     return row
 
 
+def terminal_bucket(row: dict) -> str:
+    status = str(row.get("status", ""))
+    if status == "certified_root":
+        return "certified_root"
+    if status == "root":
+        return "root"
+    if status == "approx_root" or row_has_usable_root(row):
+        return "approx_root"
+    if status in {"stationary_nonroot", "certificate_fail"}:
+        return "stationary_or_certificate"
+    if status in {"budget_exhausted", "stage_budget_stop", "max_iter"}:
+        return "budget_or_iteration"
+    if status in {"escaped_to_infinity", "diverged"}:
+        return "diverged_or_escape"
+    if status in {"excluded_no_root", "box_exhausted", "box_unresolved"}:
+        return "box_or_exclusion"
+    if status in {"branch_exhausted"}:
+        return "branch_exhausted"
+    return "other"
+
+
 def run_all() -> list[dict]:
     rows: list[dict] = []
+    hybrid_ablations = [
+        HybridConfig(),
+        HybridConfig(method_name="l3_hybrid_no_radial", enable_radial=False),
+        HybridConfig(method_name="l3_hybrid_no_escape", enable_escape=False),
+        HybridConfig(method_name="l3_hybrid_no_restarts", enable_early_seeds=False, enable_restarts=False),
+        HybridConfig(method_name="l3_hybrid_no_branch", enable_branch=False),
+        HybridConfig(method_name="l3_hybrid_no_box", enable_box=False),
+        HybridConfig(
+            method_name="l3_hybrid_local_only",
+            enable_fast_lm=False,
+            enable_radial=False,
+            enable_early_seeds=False,
+            enable_escape=False,
+            enable_restarts=False,
+            enable_branch=False,
+            enable_box=False,
+        ),
+    ]
     methods = [
         ("orig_newton_armijo", lambda p, x, sid, b: original_newton_armijo(p, x, sid, budget=b)),
         ("multi_newton_armijo", lambda p, x, sid, b: multistart_classic(p, x, sid, "multi_newton_armijo", budget=b)),
@@ -2990,7 +3428,13 @@ def run_all() -> list[dict]:
         ("multi_krylov_lm", lambda p, x, sid, b: multistart_classic(p, x, sid, "multi_krylov_lm", budget=b)),
         ("l3_krylov_lm", lambda p, x, sid, b: l3_local(p, x, sid, "l3_krylov_lm", budget=b)),
         ("l3_portfolio", lambda p, x, sid, b: l3_local(p, x, sid, "l3_portfolio", budget=b)),
-        ("l3_framework_hybrid", lambda p, x, sid, b: l3_framework_hybrid(p, x, sid, budget=b)),
+        *[
+            (
+                cfg.method_name,
+                (lambda cfg: (lambda p, x, sid, b: l3_framework_hybrid(p, x, sid, budget=b, config=cfg)))(cfg),
+            )
+            for cfg in hybrid_ablations
+        ],
         ("l3_certified_box", lambda p, x, sid, b: l3_certified_box_search(p, x, sid, budget=b)),
         (
             "orig_pseudo_arclength",
@@ -3059,6 +3503,7 @@ def summarize(rows: list[dict]) -> tuple[list[dict], list[dict]]:
         successes = [r for r in root_cases if r["success"]]
         traps = [r for r in rs if r["status"] == "stationary_nonroot"]
         exhausted = [r for r in rs if bool(r.get("budget_exhausted", False))]
+        terminal_counts = Counter(terminal_bucket(r) for r in rs)
         method_summary.append(
             {
                 "method": method,
@@ -3075,6 +3520,15 @@ def summarize(rows: list[dict]) -> tuple[list[dict], list[dict]]:
                 "budget_exhausted_cases": len(exhausted),
                 "median_time_sec": float(np.median([r["time_sec"] for r in rs])),
                 "total_rejected": int(sum(r["rejected"] for r in rs)),
+                "certified_roots": int(terminal_counts.get("certified_root", 0)),
+                "plain_roots": int(terminal_counts.get("root", 0)),
+                "approx_roots": int(terminal_counts.get("approx_root", 0)),
+                "budget_or_iteration_failures": int(terminal_counts.get("budget_or_iteration", 0)),
+                "stationary_or_certificate_failures": int(terminal_counts.get("stationary_or_certificate", 0)),
+                "diverged_or_escape_failures": int(terminal_counts.get("diverged_or_escape", 0)),
+                "box_or_exclusion_outputs": int(terminal_counts.get("box_or_exclusion", 0)),
+                "branch_exhausted_outputs": int(terminal_counts.get("branch_exhausted", 0)),
+                "other_outputs": int(terminal_counts.get("other", 0)),
             }
         )
 
@@ -3156,6 +3610,37 @@ def write_outputs(rows: list[dict], outdir: Path) -> None:
             f"| {s['median_residual_root_cases']:.2e} | {s['median_budget_used']:.1f} | {s['budget_exhausted_cases']} "
             f"| {s['median_nfev']:.1f} | {s['median_njev']:.1f} "
             f"| {s['median_iters']:.1f} | {s['total_rejected']} | {s['stationary_traps']} |"
+        )
+    lines.append("")
+    hybrid_methods = [
+        s
+        for s in method_summary
+        if s["method"] == "l3_framework_hybrid" or s["method"].startswith("l3_hybrid_")
+    ]
+    if hybrid_methods:
+        lines.append("## Hybrid Ablation Study")
+        lines.append("")
+        lines.append("| Method | Root success | Median residual | Median budget | Certified | Approx/plain | Budget/iter fail | Stationary/cert fail | Diverged/escape |")
+        lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+        for s in sorted(hybrid_methods, key=lambda x: (-x["root_success_rate"], x["method"])):
+            approx_plain = int(s["plain_roots"]) + int(s["approx_roots"])
+            lines.append(
+                f"| {s['method']} | {s['root_successes']}/{s['root_cases']} ({100*s['root_success_rate']:.1f}%) "
+                f"| {s['median_residual_root_cases']:.2e} | {s['median_budget_used']:.1f} "
+                f"| {s['certified_roots']} | {approx_plain} | {s['budget_or_iteration_failures']} "
+                f"| {s['stationary_or_certificate_failures']} | {s['diverged_or_escape_failures']} |"
+            )
+        lines.append("")
+    lines.append("## Terminal Declaration / Failure Taxonomy")
+    lines.append("")
+    lines.append("| Method | Certified | Root | Approx | Budget/iter | Stationary/cert | Diverged/escape | Box/exclusion | Branch exhausted | Other |")
+    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    for s in sorted(method_summary, key=lambda x: (-x["root_success_rate"], x["method"])):
+        lines.append(
+            f"| {s['method']} | {s['certified_roots']} | {s['plain_roots']} | {s['approx_roots']} "
+            f"| {s['budget_or_iteration_failures']} | {s['stationary_or_certificate_failures']} "
+            f"| {s['diverged_or_escape_failures']} | {s['box_or_exclusion_outputs']} "
+            f"| {s['branch_exhausted_outputs']} | {s['other_outputs']} |"
         )
     lines.append("")
     lines.append("## Per-Problem Median Residual")
@@ -3268,7 +3753,8 @@ def write_outputs(rows: list[dict], outdir: Path) -> None:
     lines.append("- Final residual and stationarity reports are direct diagnostic evaluations at the returned point, separate from the solver's charged `F/J` budget.  This prevents budget sentinels from being reported as mathematical residuals.")
     lines.append("- All original starts are deterministically projected outside `max(2.5, 0.45 sqrt(n))` in Euclidean norm; generic restart atlases no longer include the exact zero vector.")
     lines.append("- `multi_*` methods are classical solvers restarted from the same far-start deterministic atlas used by the framework; they expose how much improvement comes from restarts alone under the common budget.")
-    lines.append("- `l3_framework_hybrid` is the integrated Level-III controller: it uses stage-reserved budgets for a cheap LM sprint, early far-seed LM probes, a short Level-III local portfolio, adaptive stationary-point escape, ranked deterministic far seeds, pseudo-arclength branch tracking, and finally box exclusion/Krawczyk certification under one residual/certificate ledger.")
+    lines.append("- `l3_framework_hybrid` is the integrated Level-III controller: it uses stage-reserved budgets for a cheap LM sprint, contracted radial probes, early far-seed LM probes, a short Level-III local portfolio, adaptive stationary-point escape, ranked deterministic far seeds, pseudo-arclength branch tracking, and finally box exclusion/Krawczyk certification under one residual/certificate ledger.")
+    lines.append("- Contracted radial probes never insert the exact zero vector.  They screen and residual-rank small nonzero contractions of the original start or current incumbent, cap each radial local solve's stage budget, and are reported through the `radial_runs` and component-status fields.  The ablation row `l3_hybrid_no_radial` measures their contribution.")
     lines.append("- For high-dimensional cases (`n >= 30`), the framework reserves budget for later global layers, probes and ranks seed candidates before launching solves, prioritizes Krylov/LM candidates, and skips low-dimensional branch/box layers unless their assumptions are appropriate.")
     lines.append("- Pseudo-arclength methods now participate in every problem, including `n >= 100`, but their path and branch queues are capped and charged against the same `F/J` budget.")
     lines.append("- `zero_at_infinity_trap1` is a deliberate globalization counterexample: `F(x)=x/(1+x^2)` has the unique finite zero `x=0`, while the residual also tends to zero as `|x|` grows.  Residual-only stopping is therefore not accepted unless the returned point stays inside the finite search envelope.")
@@ -3282,9 +3768,499 @@ def write_outputs(rows: list[dict], outdir: Path) -> None:
     (outdir / "level3_benchmark_summary.md").write_text("\n".join(lines) + "\n")
 
 
+HARD_BUDGETS = (80, 120, 200, 350, 500)
+HARD_BUDGET_PROBLEMS = (
+    "broyden_tridiagonal60",
+    "broyden_tridiagonal120",
+    "trig50",
+    "trig120",
+    "ill_scaled_sine160",
+    "nonlinear_bvp120",
+    "zero_at_infinity_trap1",
+)
+HARD_ORACLE_PROBLEMS = (
+    "broyden_tridiagonal120",
+    "trig50",
+    "trig120",
+    "ill_scaled_sine160",
+    "nonlinear_bvp120",
+    "sine_multibasin120",
+)
+
+
+def clone_problem_with_jacobian(
+    problem: Problem,
+    suffix: str,
+    jfun: Callable[[np.ndarray], np.ndarray],
+    tags: str,
+) -> Problem:
+    return Problem(
+        name=f"{problem.name}_{suffix}",
+        n=problem.n,
+        f=problem.f,
+        j=jfun,
+        starts=[np.asarray(start, dtype=float).copy() for start in problem.starts],
+        has_root=problem.has_root,
+        tags=f"{problem.tags} {tags}".strip(),
+    )
+
+
+def finite_difference_jacobian(problem: Problem, rel_step: float = 1.0e-6) -> Callable[[np.ndarray], np.ndarray]:
+    def fd_j(x: np.ndarray) -> np.ndarray:
+        x = np.asarray(x, dtype=float)
+        f0 = np.asarray(problem.f(x), dtype=float)
+        J = np.empty((f0.size, x.size), dtype=float)
+        for j in range(x.size):
+            h = rel_step * max(1.0, abs(float(x[j])))
+            xp = x.copy()
+            xp[j] += h
+            fp = np.asarray(problem.f(xp), dtype=float)
+            J[:, j] = (fp - f0) / h
+        return J
+
+    return fd_j
+
+
+def perturbed_jacobian(problem: Problem, noise_level: float = 3.0e-3) -> Callable[[np.ndarray], np.ndarray]:
+    salt = 0.013 * (sum(ord(c) for c in problem.name) + problem.n)
+
+    def noisy_j(x: np.ndarray) -> np.ndarray:
+        x = np.asarray(x, dtype=float)
+        J = np.asarray(problem.j(x), dtype=float)
+        rows = np.arange(1, J.shape[0] + 1, dtype=float)[:, None]
+        cols = np.arange(1, J.shape[1] + 1, dtype=float)[None, :]
+        phase = 0.173 * rows * (cols + 1.0) + 0.017 * float(np.sum(x)) + salt
+        pattern = np.sin(phase)
+        scale = max(float(np.linalg.norm(J, ord=np.inf)), 1.0) / max(math.sqrt(max(J.shape[1], 1)), 1.0)
+        return J + noise_level * scale * pattern
+
+    return noisy_j
+
+
+def hard_oracle_problems(base_problems: list[Problem]) -> list[Problem]:
+    base = {p.name: p for p in base_problems}
+    out: list[Problem] = []
+    for name in HARD_ORACLE_PROBLEMS:
+        problem = base[name]
+        out.append(
+            clone_problem_with_jacobian(
+                problem,
+                "fdJ",
+                finite_difference_jacobian(problem, rel_step=1.0e-6),
+                "hard-oracle finite-difference-jacobian",
+            )
+        )
+        out.append(
+            clone_problem_with_jacobian(
+                problem,
+                "noisyJ",
+                perturbed_jacobian(problem, noise_level=3.0e-3),
+                "hard-oracle deterministic-jacobian-perturbation",
+            )
+        )
+    return out
+
+
+def selected_problems(base_problems: list[Problem], names: tuple[str, ...]) -> list[Problem]:
+    by_name = {p.name: p for p in base_problems}
+    return [by_name[name] for name in names]
+
+
+def hard_budget_methods() -> list[tuple[str, Callable[[Problem, np.ndarray, int, EvalBudget], dict]]]:
+    return [
+        ("orig_lm", lambda p, x, sid, b: original_lm(p, x, sid, budget=b)),
+        ("multi_lm", lambda p, x, sid, b: multistart_classic(p, x, sid, "multi_lm", budget=b)),
+        ("l3_portfolio", lambda p, x, sid, b: l3_local(p, x, sid, "l3_portfolio", budget=b)),
+        (
+            "l3_framework_hybrid",
+            lambda p, x, sid, b: l3_framework_hybrid(p, x, sid, budget=b, config=HybridConfig()),
+        ),
+        (
+            "l3_hybrid_no_radial",
+            lambda p, x, sid, b: l3_framework_hybrid(
+                p,
+                x,
+                sid,
+                budget=b,
+                config=HybridConfig(method_name="l3_hybrid_no_radial", enable_radial=False),
+            ),
+        ),
+        (
+            "l3_hybrid_no_restarts",
+            lambda p, x, sid, b: l3_framework_hybrid(
+                p,
+                x,
+                sid,
+                budget=b,
+                config=HybridConfig(
+                    method_name="l3_hybrid_no_restarts",
+                    enable_early_seeds=False,
+                    enable_restarts=False,
+                ),
+            ),
+        ),
+        (
+            "l3_hybrid_no_branch",
+            lambda p, x, sid, b: l3_framework_hybrid(
+                p,
+                x,
+                sid,
+                budget=b,
+                config=HybridConfig(method_name="l3_hybrid_no_branch", enable_branch=False),
+            ),
+        ),
+    ]
+
+
+def hard_oracle_methods() -> list[tuple[str, Callable[[Problem, np.ndarray, int, EvalBudget], dict]]]:
+    return [
+        ("orig_lm", lambda p, x, sid, b: original_lm(p, x, sid, budget=b)),
+        ("multi_lm", lambda p, x, sid, b: multistart_classic(p, x, sid, "multi_lm", budget=b)),
+        ("l3_portfolio", lambda p, x, sid, b: l3_local(p, x, sid, "l3_portfolio", budget=b)),
+        (
+            "l3_framework_hybrid",
+            lambda p, x, sid, b: l3_framework_hybrid(p, x, sid, budget=b, config=HybridConfig()),
+        ),
+        (
+            "l3_hybrid_no_radial",
+            lambda p, x, sid, b: l3_framework_hybrid(
+                p,
+                x,
+                sid,
+                budget=b,
+                config=HybridConfig(method_name="l3_hybrid_no_radial", enable_radial=False),
+            ),
+        ),
+    ]
+
+
+def hard_policy_methods() -> list[tuple[str, Callable[[Problem, np.ndarray, int, EvalBudget], dict]]]:
+    configs = [
+        HybridConfig(method_name="hard_default"),
+        HybridConfig(
+            method_name="hard_radial_cap40",
+            radial_stage_cap_low=30,
+            radial_stage_cap_high=40,
+            radial_stage_cap_very_high=45,
+        ),
+        HybridConfig(
+            method_name="hard_radial_cap140",
+            radial_stage_cap_low=70,
+            radial_stage_cap_high=120,
+            radial_stage_cap_very_high=140,
+        ),
+        HybridConfig(
+            method_name="hard_restart_small",
+            early_seed_max_high=1,
+            restart_atlas_max_low=3,
+            restart_atlas_max_high=4,
+            restart_screen_selected_high=2,
+            restart_screen_selected_very_high=2,
+        ),
+        HybridConfig(
+            method_name="hard_restart_large",
+            early_seed_max_high=3,
+            restart_atlas_max_low=8,
+            restart_atlas_max_high=14,
+            restart_screen_selected_high=6,
+            restart_screen_selected_very_high=5,
+        ),
+        HybridConfig(method_name="hard_reserve_low", budget_reserve_scale=0.55, budget_reserve_cap_fraction=0.25),
+        HybridConfig(method_name="hard_reserve_high", budget_reserve_scale=1.45, budget_reserve_cap_fraction=0.65),
+        HybridConfig(method_name="hard_no_radial", enable_radial=False),
+        HybridConfig(method_name="hard_no_restarts", enable_early_seeds=False, enable_restarts=False),
+    ]
+    return [
+        (
+            cfg.method_name,
+            (lambda cfg: (lambda p, x, sid, b: l3_framework_hybrid(p, x, sid, budget=b, config=cfg)))(cfg),
+        )
+        for cfg in configs
+    ]
+
+
+def run_hard_case(
+    *,
+    rows: list[dict],
+    problem: Problem,
+    x0: np.ndarray,
+    sid: int,
+    method_name: str,
+    fn: Callable[[Problem, np.ndarray, int, EvalBudget], dict],
+    budget_units: int,
+    suite: str,
+    oracle_model: str,
+    policy: str,
+) -> None:
+    budget = EvalBudget(budget_units)
+    row = fn(problem, x0, sid, budget)
+    row = attach_budget_metadata(row, budget, x0)
+    row["has_root"] = problem.has_root
+    row["tags"] = problem.tags
+    row["hard_suite"] = suite
+    row["oracle_model"] = oracle_model
+    row["policy"] = policy
+    row["budget_units"] = budget_units
+    rows.append(row)
+    print(
+        f"[hard:{suite}] {problem.name:30s} start={sid} {method_name:24s} "
+        f"B={budget_units:3d} {row['status']:20s} r={row['final_residual']:.2e} "
+        f"used={row['budget_used']:4d}/{row['eval_budget']}"
+    )
+
+
+def run_hard_experiments() -> list[dict]:
+    rows: list[dict] = []
+    base_problems = build_problems()
+    budget_problems = selected_problems(base_problems, HARD_BUDGET_PROBLEMS)
+    for budget_units in HARD_BUDGETS:
+        for problem in budget_problems:
+            for sid, x0 in enumerate(problem.starts):
+                for method_name, fn in hard_budget_methods():
+                    run_hard_case(
+                        rows=rows,
+                        problem=problem,
+                        x0=x0,
+                        sid=sid,
+                        method_name=method_name,
+                        fn=fn,
+                        budget_units=budget_units,
+                        suite="budget_sweep",
+                        oracle_model="exactJ",
+                        policy=method_name,
+                    )
+
+    for problem in hard_oracle_problems(base_problems):
+        oracle_model = "fdJ" if problem.name.endswith("_fdJ") else "noisyJ"
+        for sid, x0 in enumerate(problem.starts):
+            for method_name, fn in hard_oracle_methods():
+                run_hard_case(
+                    rows=rows,
+                    problem=problem,
+                    x0=x0,
+                    sid=sid,
+                    method_name=method_name,
+                    fn=fn,
+                    budget_units=500,
+                    suite="oracle_stress",
+                    oracle_model=oracle_model,
+                    policy=method_name,
+                )
+
+    policy_problems = selected_problems(base_problems, HARD_BUDGET_PROBLEMS)
+    for problem in policy_problems:
+        for sid, x0 in enumerate(problem.starts):
+            for method_name, fn in hard_policy_methods():
+                run_hard_case(
+                    rows=rows,
+                    problem=problem,
+                    x0=x0,
+                    sid=sid,
+                    method_name=method_name,
+                    fn=fn,
+                    budget_units=350,
+                    suite="policy_sensitivity",
+                    oracle_model="exactJ",
+                    policy=method_name,
+                )
+    return rows
+
+
+def grouped_hard_summary(rows: list[dict], group_keys: tuple[str, ...]) -> list[dict]:
+    groups: dict[tuple[str, ...], list[dict]] = {}
+    for row in rows:
+        key = tuple(str(row.get(k, "")) for k in group_keys)
+        groups.setdefault(key, []).append(row)
+    out: list[dict] = []
+    for key, rs in sorted(groups.items()):
+        root_cases = [r for r in rs if r.get("has_root", True)]
+        successes = [r for r in root_cases if r.get("success", False)]
+        terminal_counts = Counter(terminal_bucket(r) for r in rs)
+        item = {k: v for k, v in zip(group_keys, key)}
+        item.update(
+            {
+                "root_successes": len(successes),
+                "root_cases": len(root_cases),
+                "root_success_rate": len(successes) / max(len(root_cases), 1),
+                "median_residual": float(np.median([r["final_residual"] for r in root_cases])) if root_cases else float("nan"),
+                "median_budget_used": float(np.median([r.get("budget_used", r["nfev"] + r["njev"]) for r in rs])),
+                "budget_exhausted": int(sum(bool(r.get("budget_exhausted", False)) for r in rs)),
+                "certified_roots": int(terminal_counts.get("certified_root", 0)),
+                "plain_roots": int(terminal_counts.get("root", 0)),
+                "approx_roots": int(terminal_counts.get("approx_root", 0)),
+                "budget_or_iteration_failures": int(terminal_counts.get("budget_or_iteration", 0)),
+                "stationary_or_certificate_failures": int(terminal_counts.get("stationary_or_certificate", 0)),
+                "diverged_or_escape_failures": int(terminal_counts.get("diverged_or_escape", 0)),
+            }
+        )
+        out.append(item)
+    return out
+
+
+def write_summary_csv(path: Path, rows: list[dict]) -> None:
+    if not rows:
+        return
+    with path.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def write_hard_outputs(rows: list[dict], outdir: Path) -> None:
+    outdir.mkdir(exist_ok=True)
+    traces = []
+    csv_rows = []
+    for idx, row in enumerate(rows):
+        row_copy = dict(row)
+        trace = row_copy.pop("contract_trace", [])
+        if trace:
+            traces.append(
+                {
+                    "row_id": idx,
+                    "method": row["method"],
+                    "problem": row["problem"],
+                    "start_id": row["start_id"],
+                    "status": row["status"],
+                    "success": row["success"],
+                    "hard_suite": row.get("hard_suite", ""),
+                    "oracle_model": row.get("oracle_model", ""),
+                    "policy": row.get("policy", ""),
+                    "budget_units": row.get("budget_units", ""),
+                    "trace": trace,
+                }
+            )
+        csv_rows.append(row_copy)
+
+    fieldnames = sorted({k for row in csv_rows for k in row.keys()})
+    with (outdir / "hard_benchmark_results.csv").open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(csv_rows)
+    with (outdir / "hard_contract_traces.jsonl").open("w") as f:
+        for item in traces:
+            f.write(json.dumps(item, allow_nan=True) + "\n")
+
+    budget_summary = grouped_hard_summary(
+        [r for r in rows if r.get("hard_suite") == "budget_sweep"],
+        ("budget_units", "method"),
+    )
+    oracle_summary = grouped_hard_summary(
+        [r for r in rows if r.get("hard_suite") == "oracle_stress"],
+        ("oracle_model", "method"),
+    )
+    policy_summary = grouped_hard_summary(
+        [r for r in rows if r.get("hard_suite") == "policy_sensitivity"],
+        ("policy",),
+    )
+    overall_summary = grouped_hard_summary(rows, ("hard_suite", "method"))
+    write_summary_csv(outdir / "hard_budget_sweep_summary.csv", budget_summary)
+    write_summary_csv(outdir / "hard_oracle_summary.csv", oracle_summary)
+    write_summary_csv(outdir / "hard_policy_summary.csv", policy_summary)
+    write_summary_csv(outdir / "hard_overall_summary.csv", overall_summary)
+
+    with (outdir / "hard_benchmark_results.json").open("w") as f:
+        json.dump(
+            {
+                "rows": rows,
+                "budget_summary": budget_summary,
+                "oracle_summary": oracle_summary,
+                "policy_summary": policy_summary,
+                "overall_summary": overall_summary,
+            },
+            f,
+            indent=2,
+            allow_nan=True,
+        )
+
+    lines = []
+    lines.append("# Hard Level-III Benchmark Summary")
+    lines.append("")
+    lines.append("This file extends the baseline benchmark with deliberately harder tests: low-budget sweeps, finite-difference/noisy Jacobian oracles, and hybrid policy sensitivity.")
+    lines.append("")
+    lines.append("## Budget Sensitivity")
+    lines.append("")
+    lines.append("| Budget | Method | Root success | Median residual | Median budget used | Budget exhausted |")
+    lines.append("|---:|---|---:|---:|---:|---:|")
+    for s in sorted(budget_summary, key=lambda x: (int(x["budget_units"]), -x["root_success_rate"], x["method"])):
+        lines.append(
+            f"| {s['budget_units']} | {s['method']} | "
+            f"{s['root_successes']}/{s['root_cases']} ({100*s['root_success_rate']:.1f}%) "
+            f"| {s['median_residual']:.2e} | {s['median_budget_used']:.1f} | {s['budget_exhausted']} |"
+        )
+    lines.append("")
+    lines.append("## Oracle Stress")
+    lines.append("")
+    lines.append("| Oracle | Method | Root success | Median residual | Median budget used | Budget exhausted |")
+    lines.append("|---|---|---:|---:|---:|---:|")
+    for s in sorted(oracle_summary, key=lambda x: (x["oracle_model"], -x["root_success_rate"], x["method"])):
+        lines.append(
+            f"| {s['oracle_model']} | {s['method']} | "
+            f"{s['root_successes']}/{s['root_cases']} ({100*s['root_success_rate']:.1f}%) "
+            f"| {s['median_residual']:.2e} | {s['median_budget_used']:.1f} | {s['budget_exhausted']} |"
+        )
+    lines.append("")
+    lines.append("## Hybrid Policy Sensitivity")
+    lines.append("")
+    lines.append("| Policy | Root success | Median residual | Median budget used | Certified | Plain/approx | Budget/iter fail |")
+    lines.append("|---|---:|---:|---:|---:|---:|---:|")
+    for s in sorted(policy_summary, key=lambda x: (-x["root_success_rate"], x["policy"])):
+        plain_approx = int(s["plain_roots"]) + int(s["approx_roots"])
+        lines.append(
+            f"| {s['policy']} | {s['root_successes']}/{s['root_cases']} ({100*s['root_success_rate']:.1f}%) "
+            f"| {s['median_residual']:.2e} | {s['median_budget_used']:.1f} "
+            f"| {s['certified_roots']} | {plain_approx} | {s['budget_or_iteration_failures']} |"
+        )
+    lines.append("")
+
+    radial_rows = [
+        r
+        for r in rows
+        if str(r.get("method", "")).startswith(("l3_framework_hybrid", "hard_"))
+        and int(r.get("radial_runs", 0) or 0) > 0
+    ]
+    lines.append("## Radial Probe Usage")
+    lines.append("")
+    lines.append("| Suite | Method | Rows using radial | Successes | Median radial runs | Median budget used |")
+    lines.append("|---|---|---:|---:|---:|---:|")
+    radial_groups: dict[tuple[str, str], list[dict]] = {}
+    for row in radial_rows:
+        radial_groups.setdefault((str(row.get("hard_suite", "")), str(row.get("method", ""))), []).append(row)
+    for (suite, method), rs in sorted(radial_groups.items()):
+        successes = [r for r in rs if r.get("success", False)]
+        lines.append(
+            f"| {suite} | {method} | {len(rs)} | {len(successes)} "
+            f"| {float(np.median([int(r.get('radial_runs', 0) or 0) for r in rs])):.1f} "
+            f"| {float(np.median([r.get('budget_used', r['nfev'] + r['njev']) for r in rs])):.1f} |"
+        )
+    lines.append("")
+
+    failures = [r for r in rows if r.get("has_root", True) and not r.get("success", False)]
+    lines.append("## Worst Unresolved Root Cases")
+    lines.append("")
+    lines.append("| Suite | Budget | Oracle | Method | Problem | Start | Status | Residual | Budget used |")
+    lines.append("|---|---:|---|---|---|---:|---|---:|---:|")
+    failures.sort(key=lambda r: (str(r.get("hard_suite", "")), str(r.get("method", "")), float(r.get("final_residual", float("inf")))))
+    for row in failures[:60]:
+        lines.append(
+            f"| {row.get('hard_suite', '')} | {row.get('budget_units', '')} | {row.get('oracle_model', '')} "
+            f"| {row['method']} | {row['problem']} | {row['start_id']} | {row['status']} "
+            f"| {float(row['final_residual']):.2e} | {row.get('budget_used', row['nfev'] + row['njev'])} |"
+        )
+    lines.append("")
+    lines.append("## Notes")
+    lines.append("")
+    lines.append("- Budget sweeps use the hardest exact-J root cases from the baseline suite and budgets 80, 120, 200, 350, and 500.")
+    lines.append("- Oracle stress keeps the residual function exact but replaces the Jacobian by either a forward finite-difference Jacobian or a deterministic dense perturbation of the analytic Jacobian.")
+    lines.append("- Policy sensitivity keeps the hard exact-J cases at budget 350 and varies radial stage caps, restart atlas size, and budget reservation scale.")
+    lines.append("- The finite-difference Jacobian is counted as one charged Jacobian call, matching the black-box oracle accounting used by the rest of the benchmark; the table is therefore an algorithmic robustness stress, not a wall-clock finite-difference cost model.")
+    (outdir / "hard_benchmark_summary.md").write_text("\n".join(lines) + "\n")
+
+
 def main() -> None:
     rows = run_all()
-    write_outputs(rows, Path("JSC/benchmark_results_logged"))
+    write_outputs(rows, (Path(__file__).resolve().parent / "benchmark_results_logged"))
+    hard_rows = run_hard_experiments()
+    write_hard_outputs(hard_rows, (Path(__file__).resolve().parent / "benchmark_results_logged"))
 
 
 if __name__ == "__main__":

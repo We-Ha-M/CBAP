@@ -1,0 +1,10 @@
+policy,root_successes,root_cases,root_success_rate,median_residual,median_budget_used,budget_exhausted,certified_roots,plain_roots,approx_roots,budget_or_iteration_failures,stationary_or_certificate_failures,diverged_or_escape_failures
+hard_default,11,16,0.6875,3.1644485753124767e-15,302.5,2,9,2,0,4,1,0
+hard_no_radial,9,16,0.5625,2.0194470325237344e-10,319.0,1,8,1,0,5,1,1
+hard_no_restarts,11,16,0.6875,3.1644485753124767e-15,246.5,2,9,2,0,4,1,0
+hard_radial_cap140,11,16,0.6875,3.1644485753124767e-15,302.5,2,9,2,0,4,1,0
+hard_radial_cap40,12,16,0.75,2.6577600966673285e-15,302.5,3,9,3,0,3,1,0
+hard_reserve_high,15,16,0.9375,2.1403112399279944e-15,298.0,5,10,5,0,1,0,0
+hard_reserve_low,12,16,0.75,3.1644485753124767e-15,302.5,5,9,3,0,4,0,0
+hard_restart_large,11,16,0.6875,3.1644485753124767e-15,302.5,2,9,2,0,4,1,0
+hard_restart_small,11,16,0.6875,3.1644485753124767e-15,302.5,2,9,2,0,4,1,0

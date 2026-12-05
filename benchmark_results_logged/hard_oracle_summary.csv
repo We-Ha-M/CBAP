@@ -1,0 +1,11 @@
+oracle_model,method,root_successes,root_cases,root_success_rate,median_residual,median_budget_used,budget_exhausted,certified_roots,plain_roots,approx_roots,budget_or_iteration_failures,stationary_or_certificate_failures,diverged_or_escape_failures
+fdJ,l3_framework_hybrid,14,14,1.0,6.607485239860832e-16,238.0,1,13,1,0,0,0,0
+fdJ,l3_hybrid_no_radial,10,14,0.7142857142857143,1.629886301294332e-13,238.5,4,9,1,0,4,0,0
+fdJ,l3_portfolio,7,14,0.5,2.9722982389186204e-08,252.5,6,0,7,1,6,0,0
+fdJ,multi_lm,7,14,0.5,5.1621980678966884e-08,195.5,4,0,7,2,5,0,0
+fdJ,orig_lm,5,14,0.35714285714285715,0.002702669054966854,82.5,1,0,5,0,1,2,0
+noisyJ,l3_framework_hybrid,13,14,0.9285714285714286,1.4320833436833091e-11,350.5,2,11,2,0,1,0,0
+noisyJ,l3_hybrid_no_radial,8,14,0.5714285714285714,1.2026556325724401e-09,435.0,5,7,1,0,6,0,0
+noisyJ,l3_portfolio,3,14,0.21428571428571427,0.21382794465552302,490.5,6,0,3,0,7,4,0
+noisyJ,multi_lm,8,14,0.5714285714285714,9.63013729913776e-09,345.0,5,0,8,0,6,0,0
+noisyJ,orig_lm,6,14,0.42857142857142855,0.005615356982465233,118.5,0,0,6,0,1,0,0
